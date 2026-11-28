@@ -13,7 +13,7 @@ stock KDE Connect app, and other machines running lanlink.
 - **Recognized songs**: with the app's Audile setting on, each song Audile finds is
   passed to `song_command` (by default `music-tui --like`, which adds it to Liked Songs).
 - **Remote input**: the phone, or another machine, drives the mouse and keyboard
-  through `/dev/uinput` (any compositor, X11 too). `lanlink remote <device>` does
+  through `/dev/uinput` (any Wayland compositor). `lanlink remote <device>` does
   the reverse and drives another machine from this keyboard; Ctrl+Alt+Esc releases.
 
 Not included: SMS, calls, notification sync, automatic clipboard sync, screen sharing.
@@ -33,7 +33,7 @@ cargo build --release
 install -Dm755 target/release/lanlink ~/.local/bin/lanlink
 ```
 
-`sshfs` is needed for phone browsing and `wl-clipboard` (or `xclip` on X11) for the clipboard. For remote input, give the `input` group
+`sshfs` is needed for phone browsing and `wl-clipboard` for the clipboard. For remote input, give the `input` group
 access to uinput (the AUR package installs these two files):
 
 ```sh

@@ -1,5 +1,5 @@
 //! Receiving remote input (kdeconnect.mousepad.request): inject it through
-//! virtual uinput devices, so it works under any Wayland compositor or X11.
+//! virtual uinput devices, so it works under any Wayland compositor.
 //! Also holds the key tables shared with the sending side (capture.rs).
 
 use crate::daemon::Daemon;

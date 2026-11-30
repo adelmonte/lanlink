@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ pub fn state_text(d: &Value) -> String {
 
 enum Mode {
     Normal,
-    Help,
+    Help(u16),
     ConfirmUnpair(String, String),
     Connect(String),
     Picker(Picker),
@@ -176,7 +176,15 @@ impl App {
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k),
-            Mode::Help => {}
+            Mode::Help(s) => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help(s.saturating_add(1)),
+                KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Help(s.saturating_sub(1)),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.mode = Mode::Help(s.saturating_add(10)),
+                KeyCode::PageUp => self.mode = Mode::Help(s.saturating_sub(10)),
+                KeyCode::Home | KeyCode::Char('g') => self.mode = Mode::Help(0),
+                KeyCode::End | KeyCode::Char('G') => self.mode = Mode::Help(u16::MAX),
+                _ => {}
+            },
             Mode::ConfirmUnpair(id, name) => {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Enter) {
                     self.act(Request::Unpair { device: id }, &format!("Unpaired {name}."));
@@ -207,7 +215,7 @@ impl App {
         let b = |k: &str| sel.as_ref().and_then(|d| d[k].as_bool()).unwrap_or(false);
         match k.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help(0),
             KeyCode::Down | KeyCode::Char('j') if n > 0 => {
                 self.list.select(Some((self.list.selected().unwrap_or(0) + 1).min(n - 1)))
             }
@@ -331,7 +339,7 @@ impl App {
         self.draw_pair_popup(f);
         match &mut self.mode {
             Mode::Normal => {}
-            Mode::Help => draw_help(f),
+            Mode::Help(s) => *s = (*s).min(draw_help(f, *s)),
             Mode::ConfirmUnpair(_, name) => {
                 let area = popup(f.area(), 44, 5);
                 f.render_widget(Clear, area);
@@ -507,26 +515,133 @@ fn detail_lines(d: &Value) -> Vec<Line<'static>> {
     out
 }
 
-fn draw_help(f: &mut Frame) {
-    let area = popup(f.area(), 60, 20);
-    f.render_widget(Clear, area);
-    let text = "\
-j / k, arrows   move
-p               pair with selected device
-a / x           accept / reject a pair request
-u               unpair
-s               send a file
-m               mount / unmount the phone's storage
-o               open the mount in your file manager
-r               control the device with this keyboard
-                and touchpad (Ctrl+Alt+Esc releases)
-R               release remote control
-P               ping
-c               connect by IP address
-q               quit (the daemon keeps running)
+enum HelpRow {
+    Section(&'static str),
+    Key(&'static str, &'static str),
+    Text(&'static str),
+}
 
-Received files go to your Downloads folder.";
-    f.render_widget(Paragraph::new(text).block(Block::bordered().title(" Help (any key closes) ")), area);
+const HELP: &[HelpRow] = &[
+    HelpRow::Section("Devices"),
+    HelpRow::Key("j / k, arrows", "move"),
+    HelpRow::Key("p", "pair with selected device"),
+    HelpRow::Key("a / x", "accept / reject a pair request"),
+    HelpRow::Key("u", "unpair"),
+    HelpRow::Key("P", "ping"),
+    HelpRow::Key("c", "connect by IP address"),
+    HelpRow::Section("Files"),
+    HelpRow::Key("s", "send a file"),
+    HelpRow::Key("m", "mount / unmount the phone's storage"),
+    HelpRow::Key("o", "open the mount in your file manager"),
+    HelpRow::Text("Received files go to your Downloads folder."),
+    HelpRow::Section("Remote control"),
+    HelpRow::Key("r", "control the device with this keyboard and touchpad (Ctrl+Alt+Esc releases)"),
+    HelpRow::Key("R", "release remote control"),
+    HelpRow::Section("General"),
+    HelpRow::Key("q", "quit (the daemon keeps running)"),
+];
+
+fn width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ') {
+        if !cur.is_empty() && width(&cur) + 1 + width(word) > w {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+        while width(&cur) > w {
+            let mut head = String::new();
+            for c in cur.chars() {
+                if width(&head) + width(c.encode_utf8(&mut [0; 4])) > w {
+                    break;
+                }
+                head.push(c);
+            }
+            cur = cur[head.len()..].to_string();
+            lines.push(head);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Returns the max scroll so the caller can clamp.
+fn draw_help(f: &mut Frame, scroll: u16) -> u16 {
+    let accent = Style::new().fg(Color::Cyan);
+    let dim = Style::new().fg(Color::Indexed(248));
+    let area = f.area();
+    let key_w = HELP.iter().filter_map(|r| if let HelpRow::Key(k, _) = r { Some(width(k)) } else { None }).max().unwrap_or(8);
+    let longest = HELP.iter().filter_map(|r| if let HelpRow::Key(_, d) = r { Some(width(d)) } else { None }).max().unwrap_or(30);
+    let fixed = key_w + 3;
+    let room = (area.width as usize).saturating_sub(6 + fixed);
+    let desc_w = longest.min(50).min(room).max(10);
+    let w = fixed + desc_w;
+
+    let mut sec_w = vec![0usize; HELP.len()];
+    let mut start = 0;
+    for i in 0..=HELP.len() {
+        if i == HELP.len() || matches!(HELP[i], HelpRow::Section(_)) {
+            let m = HELP[start..i].iter().filter_map(|r| if let HelpRow::Key(_, d) = r { Some(width(d)) } else { None }).max().unwrap_or(0);
+            sec_w[start..i].fill(m.min(desc_w));
+            start = i;
+        }
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    for (ri, r) in HELP.iter().enumerate() {
+        match r {
+            HelpRow::Section(s) => {
+                if !lines.is_empty() {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{s} "), accent),
+                    Span::raw("─".repeat(w.saturating_sub(width(s) + 1))),
+                ]));
+            }
+            HelpRow::Key(k, d) => {
+                for (i, part) in wrap(d, sec_w[ri]).into_iter().enumerate() {
+                    let key = if i == 0 { *k } else { "" };
+                    lines.push(Line::from(vec![Span::styled(format!(" {key:<key_w$}  "), accent), Span::raw(part)]));
+                }
+            }
+            HelpRow::Text(t) => {
+                for part in wrap(t, w.saturating_sub(1)) {
+                    lines.push(Line::styled(format!(" {part}"), dim));
+                }
+            }
+        }
+    }
+
+    let r = popup(area, w as u16 + 6, lines.len() as u16 + 4);
+    f.render_widget(Clear, r);
+    let block = Block::bordered().border_type(BorderType::Rounded).title(" lanlink help ");
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let body = Rect { x: inner.x + 2, width: inner.width.saturating_sub(4), y: inner.y + 1, height: inner.height.saturating_sub(2) };
+    let max_scroll = (lines.len() as u16).saturating_sub(body.height);
+    let scroll = scroll.min(max_scroll);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    let foot = if max_scroll == 0 {
+        " Esc close ".to_string()
+    } else {
+        format!(" {}% · j/k scroll · Esc close ", scroll as usize * 100 / max_scroll as usize)
+    };
+    let fw = (width(&foot) as u16).min(r.width.saturating_sub(2));
+    if r.height > 0 {
+        let fr = Rect::new(r.right().saturating_sub(fw + 1), r.bottom() - 1, fw, 1);
+        f.render_widget(Span::styled(foot, dim), fr);
+    }
+    max_scroll
 }
 
 fn popup(area: Rect, w: u16, h: u16) -> Rect {
@@ -563,7 +678,7 @@ mod tests {
             "transfers": [{"device": "Pixel", "name": "x.jpg", "incoming": true, "total": 100, "done": 50, "status": "active"}]
         });
         app.list.select(Some(0));
-        for mode in [Mode::Normal, Mode::Help, Mode::Connect("10.0.0".into()), Mode::Picker(Picker::new("a".into()))] {
+        for mode in [Mode::Normal, Mode::Help(0), Mode::Help(u16::MAX), Mode::Connect("10.0.0".into()), Mode::Picker(Picker::new("a".into()))] {
             app.mode = mode;
             for (w, h) in [(100, 30), (40, 12), (10, 5)] {
                 let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -575,5 +690,22 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let text: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Pixel") && text.contains("1234ABCD") && text.contains("50%"));
+    }
+
+    #[test]
+    fn help_wraps_and_scrolls() {
+        let dump = |w: u16, h: u16, scroll: u16| {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut max = 0;
+            t.draw(|f| max = draw_help(f, scroll)).unwrap();
+            let buf = t.backend().buffer();
+            let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect();
+            (rows.join("\n"), max)
+        };
+        let (text, max) = dump(100, 40, 0);
+        assert_eq!(max, 0);
+        assert!(text.contains("(Ctrl+Alt+Esc releases)") && text.contains("Esc close") && !text.contains('%'));
+        let (text, max) = dump(50, 16, u16::MAX);
+        assert!(max > 0 && text.contains("100% · j/k scroll") && text.contains("running)"));
     }
 }
